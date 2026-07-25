@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.3.0 — 2026-06-11
+
+Reliability and remediation depth, all validated against the live homelab.
+
+### Remediation
+- **Health-probed DNS failover.** `ADGUARD_FAILOVER_DNS` now takes an ordered
+  candidate list (e.g. `192.168.1.250,1.1.1.1`): when AdGuard stays down, the
+  watchdog switches UniFi DHCP DNS to the first candidate that actually
+  answers — your secondary AdGuard before a raw public resolver. A sweeper
+  re-points mid-outage if the active target dies and upgrades back when a
+  preferred candidate recovers (two agreeing probes before any change);
+  originals are captured once so failback always restores the true config.
+- **HA failed-integration ladder:** detect config entries stuck in
+  `setup_error`/`setup_retry` by name → reload exactly those (auto) → restart
+  HA Core (approval).
+- **Memory-leak predictions now offer a restart** (approval) before the
+  container OOMs; `never_touch` respected, verification skipped (the trend
+  recovers slower than the window).
+- Blocked ladder rungs now yield to later rungs instead of stalling the chain.
+
+### Collectors
+- **TrueNAS migrated to JSON-RPC 2.0 over WebSocket** (`/api/current`,
+  25.04+), with sticky fallback to the deprecated REST API (removed in
+  TrueNAS 26.04). Stops the REST-deprecation alerts.
+- `WAN_DNS_SERVERS` env: probe an explicit resolver list (primary + secondary
+  AdGuard + a public resolver) so a silently-broken replica is caught before
+  a failover would point clients at it.
+- Docker collector tracks per-container image-id changes (feeds bad-update
+  detection).
+
+### AI analyst
+- Bundles now include a host-topology section derived from configured URLs
+  (which services share a host, which are separate machines), a sample of
+  unavailable HA entity ids, and image-change notes — fixing cross-host
+  misdiagnoses. `AI_CONTEXT` adds operator facts the config can't reveal.
+- Calibration: cross-host causation only via the network; timing correlation
+  treated as weak evidence; diagnose the incident at hand.
+
 ## v0.2.0 — 2026-06-10
 
 First tagged release. Everything below was built and battle-tested against a
