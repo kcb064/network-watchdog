@@ -56,6 +56,14 @@ class HomeAssistantCollector(Collector):
         r = await self._http.post(f"/api/services/{domain}/{service}", json=data)
         r.raise_for_status()
 
+    async def entity_state(self, entity_id: str) -> str | None:
+        """Current state string, or None when HA doesn't know the entity."""
+        r = await self._http.get(f"/api/states/{entity_id}", timeout=10)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return str(r.json().get("state", ""))
+
     async def error_log_tail(self, lines: int = 60) -> str:
         r = await self._http.get("/api/error_log")
         r.raise_for_status()

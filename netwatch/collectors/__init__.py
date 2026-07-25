@@ -26,4 +26,6 @@ def build_collectors(cfg: Config, db: Database) -> dict:
         collectors["unifi"] = UnifiCollector(cfg, db)
     if cfg.truenas.enabled:
         collectors["truenas"] = TruenasCollector(cfg, db)
+    for collector in collectors.values():
+        collector.peers = collectors
     return collectors

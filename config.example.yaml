@@ -72,6 +72,11 @@ adguard:
   # Protection found disabled: notify immediately, auto re-enable after N minutes.
   # 0 = re-enable right away, -1 = never auto re-enable.
   auto_reenable_after_minutes: 30
+  # Pause blocking on purpose from Home Assistant? Name the entity that says so
+  # (the timer/boolean your pause button starts). While it reads on/active the
+  # watchdog reports the pause and never re-enables — and if it clears while
+  # protection is still off, the rules above take over again. Needs HA enabled.
+  pause_entity: ""                  # e.g. timer.adguard_pause_timer
   avg_processing_warn_ms: 300
   # AdGuard running as a Home Assistant add-on? Set its slug (from the add-on
   # page URL) and the watchdog can restart it when it stops answering:

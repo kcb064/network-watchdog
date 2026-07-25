@@ -2,6 +2,8 @@
 
 If protection is found disabled it can auto re-enable after a configurable
 grace period (so intentionally pausing it for testing doesn't fight you).
+A deliberate pause driven from Home Assistant (a dashboard button that turns
+protection off and starts a timer) is exempt entirely — see `pause_entity`.
 """
 from __future__ import annotations
 
@@ -22,6 +24,23 @@ def normalize_processing_ms(value: float) -> float:
     return value * 1000 if value < 10 else value
 
 
+# States that mean the pause sentinel is *not* holding. Everything else that HA
+# can actually answer (on/active/paused/true/…) counts as held: a timer whose
+# countdown was stopped mid-pause is still an operator saying "leave it off".
+_PAUSE_RELEASED = {"off", "idle", "false", "0", "none", "closed"}
+
+
+def classify_pause_state(state: str | None) -> bool | None:
+    """Is the pause sentinel holding? None = HA gave no usable answer, so the
+    caller should keep whatever it decided last rather than guess."""
+    if state is None:
+        return False  # entity doesn't exist — no evidence of an intentional pause
+    s = state.strip().lower()
+    if s in ("unknown", "unavailable", ""):
+        return None
+    return s not in _PAUSE_RELEASED
+
+
 class AdguardCollector(Collector):
     id = "adguard"
 
@@ -32,9 +51,40 @@ class AdguardCollector(Collector):
         auth = (self.acfg.username, self.acfg.password) if self.acfg.username else None
         self._http = httpx.AsyncClient(base_url=self.acfg.url, auth=auth, timeout=10)
         self._disabled_since: float | None = None
+        self._pause_held = False
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    async def _pause_sentinel(self) -> tuple[bool, str]:
+        """(held, note) for the configured HA pause entity. Errors are sticky —
+        an unreachable HA must not turn a deliberate pause back on; the worst
+        case is ad-blocking staying off a while longer, which beats overriding
+        the operator."""
+        entity = self.acfg.pause_entity
+        if not entity:
+            return False, ""
+        ha = self.peers.get("ha")
+        if ha is None:
+            return False, f"{entity} unreadable — Home Assistant is not enabled"
+        try:
+            state = await ha.entity_state(entity)
+        except Exception as exc:  # noqa: BLE001 — HA down: hold the last verdict
+            log.debug("pause entity %s unreadable: %s", entity, exc)
+            return self._pause_held, (
+                f"{entity} unreadable ({exc}); holding last known state"
+            )
+        if state is None:
+            log.warning("pause entity %s does not exist in Home Assistant", entity)
+            self._pause_held = False
+            return False, f"pause entity {entity} does not exist — check ADGUARD_PAUSE_ENTITY"
+        verdict = classify_pause_state(state)
+        if verdict is None:
+            return self._pause_held, f"{entity} is unavailable; holding last known state"
+        self._pause_held = verdict
+        if verdict:
+            return True, f"{entity} is active"
+        return False, ""
 
     def _down_meta(self) -> dict:
         """Remediation ladder for AdGuard-unreachable: restart the HA add-on
@@ -88,6 +138,7 @@ class AdguardCollector(Collector):
         # Protection state + auto re-enable grace logic
         if status.get("protection_enabled", True):
             self._disabled_since = None
+            self._pause_held = False  # sticky verdict only spans one off-window
             out.checks.append(CheckResult(
                 "adguard.protection", OK, "protection enabled", severity="warn",
                 meta={"name": "AdGuard protection"},
@@ -96,23 +147,40 @@ class AdguardCollector(Collector):
             if self._disabled_since is None:
                 self._disabled_since = now
             minutes = (now - self._disabled_since) / 60
-            grace = self.acfg.auto_reenable_after_minutes
-            eligible = grace >= 0 and minutes >= grace
-            if grace < 0:
-                note = "auto re-enable is off"
-            elif eligible:
-                note = "auto re-enable due"
+            held, sentinel = await self._pause_sentinel()
+            if held:
+                # Deliberate pause: report it, but carry no remediation so
+                # nothing here — or downstream — turns protection back on. The
+                # grace clock keeps running, so if the sentinel clears and HA
+                # never restored protection, the branch below picks it up.
+                out.checks.append(CheckResult(
+                    "adguard.protection", OK,
+                    f"protection paused on purpose for {minutes:.0f} min "
+                    f"({sentinel})", severity="warn",
+                    meta={"name": "AdGuard protection"},
+                ))
             else:
-                note = f"auto re-enable in {max(grace - minutes, 0):.0f} min"
-            out.checks.append(CheckResult(
-                "adguard.protection", FAIL,
-                f"protection DISABLED for {minutes:.0f} min ({note})", severity="warn",
-                meta={
-                    "name": "AdGuard protection",
-                    "remediation": {"kind": "enable_protection", "eligible": eligible,
-                                    "name": "AdGuard protection"},
-                },
-            ))
+                grace = self.acfg.auto_reenable_after_minutes
+                eligible = grace >= 0 and minutes >= grace
+                if grace < 0:
+                    note = "auto re-enable is off"
+                elif eligible:
+                    note = "auto re-enable due"
+                else:
+                    note = f"auto re-enable in {max(grace - minutes, 0):.0f} min"
+                if sentinel:
+                    note = f"{note}; {sentinel}"
+                out.checks.append(CheckResult(
+                    "adguard.protection", FAIL,
+                    f"protection DISABLED for {minutes:.0f} min ({note})",
+                    severity="warn",
+                    meta={
+                        "name": "AdGuard protection",
+                        "remediation": {"kind": "enable_protection",
+                                        "eligible": eligible,
+                                        "name": "AdGuard protection"},
+                    },
+                ))
 
         # Stats: query volume, block rate, processing latency
         try:

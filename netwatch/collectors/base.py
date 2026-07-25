@@ -15,6 +15,10 @@ class Collector:
     def __init__(self, cfg: Config, db: Database):
         self.cfg = cfg
         self.db = db
+        # Filled in by build_collectors: the enabled collectors by id, so one
+        # collector can ask another a question (adguard -> ha entity state)
+        # without opening a second client to the same service.
+        self.peers: dict[str, "Collector"] = {}
 
     async def collect(self) -> CollectorOutput:
         raise NotImplementedError

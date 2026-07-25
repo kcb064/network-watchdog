@@ -1,5 +1,9 @@
 """Parsing/classification helpers in collectors (no network needed)."""
-from netwatch.collectors.adguard import normalize_processing_ms
+import asyncio
+
+from netwatch.collectors.adguard import (AdguardCollector, classify_pause_state,
+                                         normalize_processing_ms)
+from netwatch.config import Config
 from netwatch.collectors.base import slug
 from netwatch.collectors.docker_ import classify_container, container_name
 from netwatch.collectors.homeassistant import failed_entries, summarize_unavailable
@@ -50,6 +54,66 @@ def test_classify_restart_loop():
 def test_adguard_unit_normalization():
     assert normalize_processing_ms(0.014) == 14.0   # seconds -> ms
     assert normalize_processing_ms(23.5) == 23.5    # already ms
+
+
+def test_adguard_pause_sentinel_classification():
+    # timer running / helper on = the operator paused blocking on purpose
+    assert classify_pause_state("active") is True
+    assert classify_pause_state("on") is True
+    assert classify_pause_state("paused") is True   # countdown stopped, still off on purpose
+    # sentinel released -> normal auto re-enable rules apply again
+    assert classify_pause_state("idle") is False
+    assert classify_pause_state("off") is False
+    # no usable answer -> caller keeps its previous verdict
+    assert classify_pause_state("unavailable") is None
+    assert classify_pause_state("unknown") is None
+    # entity missing entirely: no evidence of a pause
+    assert classify_pause_state(None) is False
+
+
+class _StubHA:
+    """Stands in for the HA collector peer: canned states, then raises."""
+
+    def __init__(self, *states):
+        self.states = list(states)
+
+    async def entity_state(self, entity_id):
+        value = self.states.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def _adguard(*states):
+    cfg = Config()
+    cfg.adguard.pause_entity = "timer.adguard_pause_timer"
+    collector = AdguardCollector(cfg, None)
+    collector.peers = {"ha": _StubHA(*states)}
+    return collector
+
+
+def test_adguard_pause_sentinel_holds_when_ha_is_unreachable():
+    """An HA outage must not turn a deliberate pause back on."""
+    collector = _adguard("active", ConnectionError("HA down"))
+    assert asyncio.run(collector._pause_sentinel())[0] is True
+    assert asyncio.run(collector._pause_sentinel())[0] is True  # sticky
+
+
+def test_adguard_pause_sentinel_releases_when_timer_ends():
+    collector = _adguard("active", "idle")
+    assert asyncio.run(collector._pause_sentinel())[0] is True
+    held, note = asyncio.run(collector._pause_sentinel())
+    assert held is False and note == ""
+
+
+def test_adguard_pause_sentinel_flags_a_missing_entity():
+    held, note = asyncio.run(_adguard(None)._pause_sentinel())
+    assert held is False and "does not exist" in note
+
+
+def test_adguard_pause_sentinel_off_without_config():
+    collector = AdguardCollector(Config(), None)
+    assert asyncio.run(collector._pause_sentinel()) == (False, "")
 
 
 def test_truenas_pool_classification():

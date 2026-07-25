@@ -33,7 +33,7 @@ Per-service checks:
 
 - **UniFi** — controller reachability, gateway WAN status, internet health (latency/throughput from the gateway's view), every AP/switch (offline, hung with maxed CPU/RAM → offers reboot), client count, pending firmware updates
 - **Home Assistant** — API up + latency, unavailable-entity spikes ("top offender: zwave (12)"), pending updates, version-change events; optional container-restart remediation
-- **AdGuard Home** — reachability, protection accidentally left disabled (auto re-enables after a grace period), slow DNS processing, query/block stats
+- **AdGuard Home** — reachability, protection accidentally left disabled (auto re-enables after a grace period; a pause you started on purpose from Home Assistant is left alone), slow DNS processing, query/block stats
 - **Docker** — every container: crashed (non-zero exit), unhealthy healthcheck, restart loops (those always require approval — a restart rarely fixes a crash loop), per-container CPU/RAM
 - **TrueNAS** — pool health (DEGRADED/FAULTED = critical), capacity warnings, every TrueNAS alert (SMART failures, scrub errors) pushed individually, disk temps, host CPU/RAM, reboot detection
 - **WAN** — ICMP ping loss/latency to 1.1.1.1 + 8.8.8.8, DNS via *your AdGuard and a public resolver separately* (so you know which broke), HTTP fetch
@@ -63,6 +63,7 @@ Per-service checks:
 | `UNIFI_URL`, `UNIFI_USERNAME`, `UNIFI_PASSWORD` | UniFi monitoring |
 | `HA_URL`, `HA_TOKEN` (+ `HA_CONTAINER`) | Home Assistant monitoring (+ restart remediation) |
 | `ADGUARD_URL`, `ADGUARD_USERNAME`, `ADGUARD_PASSWORD` | AdGuard monitoring + protection re-enable |
+| `ADGUARD_PAUSE_ENTITY` | HA entity that means blocking is off *on purpose* (e.g. `timer.adguard_pause_timer` started by a dashboard pause button) — while it reads on/active the watchdog never re-enables protection |
 | `WAN_DNS_SERVERS` | Explicit resolver probe list (comma-separated) — use when running redundant DNS |
 | `TRUENAS_URL`, `TRUENAS_API_KEY` | Pool health, alerts, capacity predictions |
 | `WATCHDOG_PASSWORD` | Dashboard basic auth (user `admin`) |
@@ -121,7 +122,7 @@ mode: tiered            # in config.yaml
 | Action | Default tier | Notes |
 |---|---|---|
 | `docker.restart_container` | **auto** | crashed or unhealthy containers; max once per 30 min per container, never for restart-loops |
-| `adguard.enable_protection` | **auto** | only after the grace period (default 30 min) |
+| `adguard.enable_protection` | **auto** | only after the grace period (default 30 min), and never while `ADGUARD_PAUSE_ENTITY` says the pause is deliberate |
 | `adguard.restart_ha_addon` | **auto** | AdGuard-as-HA-add-on stopped answering (needs `ADGUARD_HA_ADDON`) |
 | `ha.reload_integration` | **auto** | HA integrations stuck in `setup_error`/`setup_retry` → reload exactly those config entries |
 | `ha.restart_core` | approve | next rung when integration reloads don't stick |

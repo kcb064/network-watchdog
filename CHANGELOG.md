@@ -19,6 +19,13 @@ Reliability and remediation depth, all validated against the live homelab.
   container OOMs; `never_touch` respected, verification skipped (the trend
   recovers slower than the window).
 - Blocked ladder rungs now yield to later rungs instead of stalling the chain.
+- **Deliberate AdGuard pauses are respected.** `ADGUARD_PAUSE_ENTITY` names a
+  Home Assistant entity (e.g. the `timer.` a dashboard pause button starts):
+  while it reads on/active, `adguard.protection` reports the pause as OK and
+  carries no remediation, so nothing re-enables blocking behind your back. An
+  HA outage holds the last known verdict rather than overriding you; once the
+  sentinel clears with protection still off, the normal grace rules resume —
+  so a pause whose HA automation failed to restore still gets fixed.
 
 ### Collectors
 - **TrueNAS migrated to JSON-RPC 2.0 over WebSocket** (`/api/current`,

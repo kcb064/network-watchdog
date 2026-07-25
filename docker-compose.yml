@@ -37,6 +37,9 @@ services:
       ADGUARD_URL: ${ADGUARD_URL:-}
       ADGUARD_USERNAME: ${ADGUARD_USERNAME:-}
       ADGUARD_PASSWORD: ${ADGUARD_PASSWORD:-}
+      # HA entity that means "blocking is off on purpose" — while it is on/active
+      # the watchdog won't re-enable protection:
+      ADGUARD_PAUSE_ENTITY: ${ADGUARD_PAUSE_ENTITY:-}  # e.g. timer.adguard_pause_timer
       # Probe these resolvers explicitly (e.g. primary + secondary AdGuard + 1.1.1.1):
       WAN_DNS_SERVERS: ${WAN_DNS_SERVERS:-}
 

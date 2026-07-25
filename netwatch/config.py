@@ -71,6 +71,11 @@ class AdguardConfig(_Base):
     # 0 = re-enable protection immediately when found disabled; -1 = never auto;
     # N>0 = auto re-enable after N minutes disabled (gives you room to test things)
     auto_reenable_after_minutes: int = 30
+    # Home Assistant entity that means "protection is off on purpose" — e.g. the
+    # timer a dashboard pause button starts (timer.adguard_pause_timer). While it
+    # reads on/active the watchdog reports the pause but never re-enables, so an
+    # intentional pause isn't fought. Requires HA monitoring.
+    pause_entity: str = ""
     avg_processing_warn_ms: float = 300.0
     # If AdGuard runs as a Home Assistant add-on, its slug (e.g.
     # "a0d7b954_adguard") lets the watchdog restart it via HA when it dies.
@@ -211,7 +216,8 @@ _SERVICE_ENV = {
                        "HA_CONTAINER": "container_name"},
     "adguard": {"ADGUARD_URL": "url", "ADGUARD_USERNAME": "username",
                 "ADGUARD_PASSWORD": "password", "ADGUARD_HA_ADDON": "ha_addon",
-                "ADGUARD_FAILOVER_DNS": "failover_dns"},
+                "ADGUARD_FAILOVER_DNS": "failover_dns",
+                "ADGUARD_PAUSE_ENTITY": "pause_entity"},
     "truenas": {"TRUENAS_URL": "url", "TRUENAS_API_KEY": "api_key"},
 }
 _ENABLED_ENV = {
