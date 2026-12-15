@@ -19,8 +19,11 @@ services:
       NTFY_SERVER: ${NTFY_SERVER:-https://ntfy.sh}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
 
-      # -- URL your PHONE can reach; powers Approve/Deny buttons in alerts
+      # -- URL your PHONE can reach; powers the buttons in alerts
+      #    (Approve/Deny a fix, Got it, Snooze, Mute)
       PUBLIC_URL: ${PUBLIC_URL:-}
+      # Daily digest of everything handled quietly: local hour 0-23, -1 = off
+      NTFY_DIGEST_HOUR: ${NTFY_DIGEST_HOUR:-8}
 
       # -- UniFi (local admin account, not ui.com SSO)
       UNIFI_URL: ${UNIFI_URL:-}
@@ -64,9 +67,11 @@ services:
       REMEDIATION_OVERRIDES: ${REMEDIATION_OVERRIDES:-}    # e.g. unifi.poe_cycle=auto
 
       # -- AI incident analysis (optional; needs a key from console.anthropic.com)
-      # When set, incidents get a Claude-written root-cause diagnosis pushed
-      # via ntfy and shown on the dashboard. Read-only: the AI never acts.
+      # When set, incidents get a Claude-written root-cause diagnosis shown
+      # on the dashboard (AI_NOTIFY=true also pushes it). Read-only: the AI
+      # never acts.
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AI_NOTIFY: ${AI_NOTIFY:-false}
       AI_MODEL: ${AI_MODEL:-claude-opus-4-8}
       # Facts the analyst can't infer (what hardware hosts what, etc.):
       AI_CONTEXT: ${AI_CONTEXT:-}

@@ -15,14 +15,21 @@ class FakeNotifier:
         self.results = []
         self.raws = []
         self.events = []
+        self.channels = []  # channel of each action result, in order
 
-    def action_result(self, act, ok, detail):
+    def action_result(self, act, ok, detail, channel="push"):
         self.results.append((act["action"], ok, detail))
+        self.channels.append(channel)
 
-    def raw(self, title, message, priority=3, tags=None, actions=None):
+    def fix_failed(self, inc, act, detail, channel="push", announced=True):
+        self.results.append((act["action"], False, detail))
+        self.channels.append(channel)
+
+    def raw(self, title, message, priority=3, tags=None, actions=None,
+            channel="push", incident_id=None):
         self.raws.append(title)
 
-    def event(self, key, title, message, severity="info", dedup_minutes=1440):
+    def event(self, key, title, message, severity="info", dedup_minutes=1440, **kw):
         self.events.append(title)
 
 
@@ -381,6 +388,8 @@ def test_chain_advances_to_dns_failover_when_restarts_exhausted(env, monkeypatch
     assert ok and unifi.failovers == [("192.168.1.28", "1.1.1.1")]
     row = db.query_one("SELECT * FROM actions WHERE id=?", (plan[1]["id"],))
     assert row["verify_deadline"] is None  # mitigation: no "didn't help" alarm
+    # an automatic fix is normally quiet, but re-pointing LAN DNS is told
+    assert rem.notifier.channels == ["push"]
 
 
 def multi_candidate_check():
@@ -631,3 +640,108 @@ def test_adguard_grace_gating(env):
     check.meta["remediation"]["eligible"] = True
     plan = asyncio.run(rem.consider(incident, check))
     assert plan[0] == "auto"
+
+
+# -- each fix is offered once per incident (the alert-loop regressions) -----------
+
+def ha_down_check():
+    return CheckResult(
+        "ha.api", FAIL, "unreachable",
+        meta={"name": "Home Assistant",
+              "remediation": {"kind": "ha_restart", "name": "homeassistant"}},
+    )
+
+
+def test_deny_sticks_for_the_incident(env):
+    """Deny used to be forgotten: the next poll (30 s later) asked again."""
+    db, cfg, docker, rem, incident = env
+    plan = asyncio.run(rem.consider(incident, ha_down_check()))
+    assert plan[0] == "approve"
+    asyncio.run(rem.deny(plan[1]["id"], plan[1]["token"]))
+    for _ in range(3):
+        assert asyncio.run(rem.consider(incident, ha_down_check())) is None
+    assert len(db.query("SELECT * FROM actions")) == 1
+    # ...but a NEW incident for the same thing may ask again
+    assert asyncio.run(rem.consider({"id": 2}, ha_down_check()))[0] == "approve"
+
+
+def test_expired_approval_is_not_re_requested(env):
+    """An ignored approval used to be re-requested every hour, forever."""
+    db, cfg, docker, rem, incident = env
+    plan = asyncio.run(rem.consider(incident, ha_down_check()))
+    db.execute("UPDATE actions SET status='expired' WHERE id=?", (plan[1]["id"],))
+    assert asyncio.run(rem.consider(incident, ha_down_check())) is None
+    assert len(db.query("SELECT * FROM actions")) == 1
+
+
+def test_no_approval_request_right_after_an_auto_fix(env):
+    """The auto-restart used to be followed, on the same poll, by an approval
+    request for the very same restart (cooldown downgrade)."""
+    db, cfg, docker, rem, incident = env
+    plan = asyncio.run(rem.consider(incident, crash_check()))
+    assert plan[0] == "auto"
+    asyncio.run(rem.execute(plan[1]))
+    assert asyncio.run(rem.consider(incident, crash_check())) is None  # verifying
+    # verify window passed without recovery -> spent, still no re-offer
+    db.execute("UPDATE actions SET status='unresolved' WHERE id=?", (plan[1]["id"],))
+    assert asyncio.run(rem.consider(incident, crash_check())) is None
+    assert docker.restarted == ["abc123"]
+
+
+def test_failed_fix_is_not_retried_or_re_offered(env):
+    db, cfg, docker, rem, incident = env
+
+    async def boom(cid):
+        raise RuntimeError("docker said no")
+
+    docker.restart_container = boom
+    docker.restart_by_name = boom
+    plan = asyncio.run(rem.consider(incident, crash_check()))
+    ok, _ = asyncio.run(rem.execute(plan[1]))
+    assert not ok
+    assert asyncio.run(rem.consider(incident, crash_check())) is None
+    assert len(db.query("SELECT * FROM actions")) == 1
+
+
+def test_lifeline_expired_offer_blocks_re_asking_but_not_auto_retries(env):
+    db, cfg, docker, rem, incident = env
+    rem.collectors["ha"] = FakeHA()
+    now = time.time()
+    key = "act_hist:adguard.restart_ha_addon:AdGuard Home add-on"
+    db.kv_set_json(key, [now - 3 * 3600, now - 2 * 3600, now - 3600])  # budget spent
+    plan = asyncio.run(rem.consider(incident, addon_down_check()))
+    assert plan[0] == "approve"
+    db.execute("UPDATE actions SET status='expired' WHERE id=?", (plan[1]["id"],))
+    assert asyncio.run(rem.consider(incident, addon_down_check())) is None  # no re-ask
+    db.kv_set_json(key, [])  # attempts aged out of the 6 h window
+    assert asyncio.run(rem.consider(incident, addon_down_check()))[0] == "auto"
+
+
+def test_automatic_success_is_quiet_approved_success_is_pushed(env):
+    db, cfg, docker, rem, incident = env
+    plan = asyncio.run(rem.consider(incident, crash_check()))
+    asyncio.run(rem.execute(plan[1]))
+    assert rem.notifier.channels == ["digest"]   # told via "self-healed" instead
+
+    cfg.remediation.mode = "approve_all"
+    plan = asyncio.run(rem.consider({"id": 2}, crash_check("sonarr")))
+    asyncio.run(rem.approve(plan[1]["id"], plan[1]["token"]))
+    assert rem.notifier.channels == ["digest", "push"]  # you asked, you hear back
+
+
+def test_repeat_failure_of_same_fix_goes_to_digest(env):
+    db, cfg, docker, rem, incident = env
+    ha = FakeHA()
+    rem.collectors["ha"] = ha
+
+    async def boom(slug):
+        raise RuntimeError("supervisor unreachable")
+
+    ha.restart_addon = boom
+    key = "act_hist:adguard.restart_ha_addon:AdGuard Home add-on"
+    for _ in range(2):
+        db.kv_set_json(key, [])  # skip the backoff between lifeline retries
+        plan = asyncio.run(rem.consider(incident, addon_down_check()))
+        assert plan[0] == "auto"
+        asyncio.run(rem.execute(plan[1]))
+    assert rem.notifier.channels == ["push", "digest"]

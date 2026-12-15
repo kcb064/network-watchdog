@@ -30,7 +30,15 @@ class StateConfig(_Base):
     flap_window_minutes: int = 60
     flap_threshold: int = 6      # state changes within window => flapping
     flap_calm_minutes: int = 30
-    remind_hours: float = 6.0    # re-notify still-open critical incidents (0 = off)
+    # "Still open" reminders for critical incidents decay: one after
+    # remind_hours, one a day later, then the daily digest takes over (0 = off).
+    remind_hours: float = 6.0
+    # A check that opens this many incidents within the window is "unstable":
+    # one heads-up, then brief drops go to the digest. It still alerts if it
+    # stays down longer than quiet_hold_minutes.
+    recurrence_threshold: int = 3
+    recurrence_window_hours: float = 24.0
+    quiet_hold_minutes: float = 15.0
 
 
 class NtfyConfig(_Base):
@@ -41,8 +49,15 @@ class NtfyConfig(_Base):
     username: str = ""           # or basic auth, optional
     password: str = ""
     notify_recoveries: bool = True
+    # Pushed only when the version changes; plain restarts go to the digest.
     startup_message: bool = True
     max_queue_age_hours: float = 6.0  # drop undeliverable notifications after this
+    # ntfy priorities (1 min .. 5 urgent). Warnings arrive silently by default.
+    priority_critical: int = 5
+    priority_warn: int = 2
+    # Local hour (0-23) for the daily digest of everything handled quietly;
+    # -1 disables it. Nothing to report = no digest.
+    digest_hour: int = 8
 
 
 class UnifiConfig(_Base):
@@ -146,6 +161,12 @@ class PredictionsConfig(_Base):
     mem_leak_window_hours: float = 24.0
     mem_leak_min_r2: float = 0.6
     latency_z_threshold: float = 3.0
+    # Hysteresis: a trend must hold for open_runs consecutive (hourly) runs to
+    # raise a prediction and be gone for close_runs to clear it. One that
+    # clears and returns within realert_hours goes to the digest, not a push.
+    open_runs: int = 2
+    close_runs: int = 3
+    realert_hours: float = 72.0
 
 
 class AIConfig(_Base):
@@ -156,6 +177,9 @@ class AIConfig(_Base):
     model: str = "claude-opus-4-8"     # AI_MODEL to override (e.g. claude-haiku-4-5)
     max_per_day: int = 20              # cap on automatic analyses (manual is uncapped)
     min_gap_minutes: int = 30          # per-incident spacing for automatic analyses
+    # Push each analysis via ntfy (AI_NOTIFY). Off: it is attached to the
+    # incident on the dashboard and noted in the digest.
+    notify: bool = False
     # Free-text facts about YOUR lab the analyst can't infer from config —
     # what hardware hosts what, where the Zigbee radio lives, etc. (AI_CONTEXT)
     context: str = ""
@@ -239,6 +263,16 @@ _SIMPLE_ENV = {
 }
 
 
+# Numeric / boolean settings: env var -> (section, field, converter).
+_TYPED_ENV = {
+    "NTFY_DIGEST_HOUR": ("ntfy", "digest_hour", int),
+    "NTFY_PRIORITY_CRITICAL": ("ntfy", "priority_critical", int),
+    "NTFY_PRIORITY_WARN": ("ntfy", "priority_warn", int),
+    "REMIND_HOURS": ("state", "remind_hours", float),
+    "AI_NOTIFY": ("ai", "notify", _bool),
+}
+
+
 def apply_env_overrides(cfg: Config) -> None:
     """Compose-only deployment mode: configure everything with plain env vars.
 
@@ -249,6 +283,15 @@ def apply_env_overrides(cfg: Config) -> None:
         val = os.environ.get(env_name)
         if val:
             setattr(getattr(cfg, section_name), attr, val)
+
+    for env_name, (section_name, attr, convert) in _TYPED_ENV.items():
+        val = os.environ.get(env_name)
+        if not val:
+            continue
+        try:
+            setattr(getattr(cfg, section_name), attr, convert(val))
+        except ValueError:
+            log.warning("Ignoring %s=%r — not a valid value", env_name, val)
 
     for section_name, mapping in _SERVICE_ENV.items():
         section = getattr(cfg, section_name)

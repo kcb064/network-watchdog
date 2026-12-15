@@ -14,8 +14,10 @@ class FakeNotifier:
     def __init__(self):
         self.raws = []
 
-    def raw(self, title, message, priority=3, tags=None, actions=None):
+    def raw(self, title, message, priority=3, tags=None, actions=None,
+            channel="push", incident_id=None):
         self.raws.append((title, message))
+        self.channels = getattr(self, "channels", []) + [channel]
 
 
 @pytest.fixture

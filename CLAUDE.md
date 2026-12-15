@@ -35,10 +35,27 @@ needs the Linux socket, fails gracefully here).
   mitigations (e.g. unifi.dns_failover): no fix-verification, undone by the
   sweeper via revert_orphans() when their incident closes. Matchers take
   (ctx, rem), not the whole check.
+- `netwatch/policy.py` — who gets told what. Three channels, quietest wins:
+  push / digest (recorded in `notify_log`, sent in the daily digest) / mute
+  (silent AND hands-off: no remediation). Sources: `rules` table (key,
+  namespace prefix or glob; timed or permanent), maintenance mode (kv),
+  per-incident ack/snooze. Every notifier call takes a `channel`. Design
+  rule: a push means "you need to do something".
+- Alert lifecycle (engine): `incidents.last_notified == 0` means the user was
+  never told. An open alert may be *held* (`hold_until`): warn + auto-fix
+  (released by fix failure/unresolved, or replaced by one "Self-healed"
+  note), recurring/flapping checks (released if still down after
+  `quiet_hold_minutes`), muted/maintenance (released when the mute lifts).
+  `_announce()` is the single place an incident is announced. Each fix is
+  offered ONCE per incident (`Remediator._spec_state`): denied / expired /
+  failed are remembered — re-asking is what made alerts loop before v0.4.
 - `netwatch/predict.py` — pure math (`linear_fit`, `fill_eta_days`,
-  `latency_anomaly`) + `_manage()` which owns prediction-kind incidents.
+  `latency_anomaly`) + `_manage()` which owns prediction-kind incidents
+  (hysteresis: open_runs/close_runs streaks, realert cooldown).
 - `netwatch/notify.py` — ntfy JSON publish via persistent SQLite queue with
-  backoff (survives WAN outages). Disabled topic ⇒ log-only.
+  backoff (survives WAN outages). Disabled topic ⇒ log-only. Incident alerts
+  carry ack/snooze/mute http-action buttons authorized by `incidents.token`
+  (ntfy allows max 3 buttons). `netwatch/digest.py` builds the daily digest.
 - `netwatch/ai.py` — opt-in Claude incident analyst (ANTHROPIC_API_KEY).
   Read-only: bundles incident + checks + actions + metrics + container/HA
   logs, calls the Messages API (anthropic SDK, adaptive thinking), stores
@@ -54,7 +71,9 @@ needs the Linux socket, fails gracefully here).
 ## Conventions / gotchas
 
 - Tests cover the pure logic; collectors are tested via their parse/classify
-  helpers only (no network mocking).
+  helpers only (no network mocking). `tests/test_engine_flow.py` drives the
+  engine end to end (temp SQLite, real Notifier) and asserts on `notify_log`
+  — add a case there for any change to what gets pushed.
 - Config is env-first: `apply_env_overrides` in config.py maps plain env vars
   (UNIFI_URL, HA_TOKEN, …) onto the config and auto-enables a service when any
   of its vars is set; `<X>_ENABLED` is the explicit override and env always

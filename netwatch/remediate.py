@@ -18,6 +18,7 @@ from typing import Any, Callable
 from .config import Config
 from .db import Database
 from .models import CheckResult
+from .policy import DIGEST, PUSH, Policy, quieter
 
 log = logging.getLogger("netwatch.remediate")
 
@@ -322,6 +323,7 @@ class Remediator:
         self.cfg = cfg
         self.collectors = collectors
         self.notifier = notifier
+        self.policy = Policy(db, cfg)
         self.analyst = None  # set by main; fix failures trigger AI diagnosis
         self._specs = {s.id: s for s in SPECS}
 
@@ -369,20 +371,44 @@ class Remediator:
                 return spec, ctx
         return None
 
-    def _spec_blocked(self, incident_id: int, spec: ActionSpec) -> bool:
-        """Is this spec already represented for the incident?"""
+    def _spec_state(self, incident_id: int, spec: ActionSpec) -> str | None:
+        """How this spec already figures in the incident, strongest first:
+
+        busy      — awaiting a human, or an active mitigation: yield to the ladder
+        verifying — ran, still inside its verify window: wait, don't pile on
+        denied    — the user said no: never again for this incident
+        spent     — ran and didn't help, or failed (non-lifeline): don't repeat
+        offered   — an approval was asked and expired: never ask again, though
+                    automatic lifeline retries may still resume
+        """
         rows = self.db.query(
-            "SELECT status, reverted FROM actions WHERE incident_id=? AND action=?",
+            "SELECT status, reverted, verify_deadline FROM actions "
+            "WHERE incident_id=? AND action=?",
             (incident_id, spec.id),
         )
+        states = set()
         for r in rows:
-            if r["status"] in ("pending", "approved"):
-                return True  # in flight / awaiting human
-            if r["status"] == "succeeded" and spec.reverter and not r["reverted"]:
-                return True  # mitigation currently active
-            if r["status"] == "unresolved" and not spec.lifeline:
-                return True  # ran fine, didn't help — don't repeat blindly
-        return False
+            status = r["status"]
+            if status in ("pending", "approved"):
+                states.add("busy")
+            elif status == "succeeded":
+                if spec.reverter:
+                    if not r["reverted"]:
+                        states.add("busy")  # mitigation currently active
+                elif r["verify_deadline"] is not None:
+                    states.add("verifying")
+                elif not spec.lifeline:
+                    states.add("spent")
+            elif status == "denied":
+                states.add("denied")
+            elif status in ("unresolved", "failed") and not spec.lifeline:
+                states.add("spent")
+            elif status == "expired":
+                states.add("offered")
+        for state in ("busy", "verifying", "denied", "spent", "offered"):
+            if state in states:
+                return state
+        return None
 
     async def consider(self, incident: dict, check: CheckResult, auto_only: bool = False):
         """Returns None | ("auto", row) | ("approve", row) | ("off", label).
@@ -413,9 +439,12 @@ class Remediator:
                 if has_next:
                     continue
                 return ("off", spec.label(ctx))
-            if self._spec_blocked(incident["id"], spec):
-                # A blocked rung (in flight, active mitigation, or proven
-                # unhelpful) yields to the rest of the ladder.
+            state = self._spec_state(incident["id"], spec)
+            if state == "verifying":
+                return None  # give the fix that just ran its chance
+            if state in ("busy", "denied", "spent"):
+                # A blocked rung (in flight, active mitigation, refused, or
+                # proven unhelpful) yields to the rest of the ladder.
                 if has_next:
                     continue
                 return None
@@ -438,6 +467,12 @@ class Remediator:
                     log.info("%s on %s on cooldown — requiring approval",
                              spec.id, target)
                     tier = "approve"
+            if tier == "approve" and state == "offered":
+                # Asked once already and it lapsed. Each fix is offered once
+                # per incident — re-asking is how alerts used to loop.
+                if has_next:
+                    continue
+                return None
             if auto_only and tier != "auto":
                 if has_next:
                     continue
@@ -486,10 +521,45 @@ class Remediator:
         )
         self._record_attempt(act["action"], act["target"], now)
         log.warning("action %s on %s: %s (%s)", act["action"], act["target"], status, detail)
-        self.notifier.action_result(act, ok, detail)
+        self._announce_result(act, ok, detail, now)
         if not ok and self.analyst and act.get("incident_id"):
             self.analyst.spawn(act["incident_id"], "fix_failed")
         return ok, detail
+
+    def _announce_result(self, act: dict, ok: bool, detail: str, now: float) -> None:
+        """A fix that worked is not news unless you asked for it; one that
+        failed is, once."""
+        inc = None
+        if act.get("incident_id"):
+            inc = self.db.query_one(
+                "SELECT * FROM incidents WHERE id=?", (act["incident_id"],)
+            )
+        channel = self.policy.incident_channel(inc, now)
+        if ok:
+            spec = self._specs.get(act["action"])
+            mitigation = bool(spec and spec.reverter)
+            if act.get("tier") != "approve" and not mitigation:
+                # Automatic: the outcome is told when the incident resolves
+                # ("self-healed") or the fix turns out not to have helped.
+                # A mitigation (DNS failover) changes how the network runs,
+                # so that one is always worth a note.
+                channel = quieter(channel, DIGEST)
+            self.notifier.action_result(act, True, detail, channel=channel)
+            return
+        earlier = self.db.query_one(
+            "SELECT id FROM actions WHERE incident_id IS ? AND action=? "
+            "AND status='failed' AND id != ?",
+            (act.get("incident_id"), act["action"], act["id"]),
+        )
+        if earlier:
+            channel = quieter(channel, DIGEST)  # a repeat failure is not news
+        announced = bool(inc and inc["last_notified"] > 0)
+        self.notifier.fix_failed(inc, act, detail, channel=channel, announced=announced)
+        if inc and channel == PUSH:
+            self.db.execute(
+                "UPDATE incidents SET last_notified=?, hold_until=NULL WHERE id=?",
+                (now, inc["id"]),
+            )
 
     async def approve(self, action_id: int, token: str) -> tuple[bool, str]:
         act = self.db.query_one("SELECT * FROM actions WHERE id=?", (action_id,))
@@ -507,7 +577,7 @@ class Remediator:
     async def revert_orphans(self) -> None:
         """Undo mitigations whose incident has closed (e.g. restore AdGuard as
         DHCP DNS once it's healthy again). Runs from the sweeper, so failed
-        reverts retry automatically; failures alert at most hourly."""
+        reverts retry automatically; failures alert at most daily."""
         rows = self.db.query(
             "SELECT a.* FROM actions a JOIN incidents i ON i.id = a.incident_id "
             "WHERE a.status='succeeded' AND a.reverted IS NULL AND i.closed IS NOT NULL"
@@ -523,7 +593,7 @@ class Remediator:
                 self.notifier.event(
                     f"revertfail.{act['id']}", f"Revert FAILED: {act['label']}",
                     f"{type(exc).__name__}: {exc} — will keep retrying.",
-                    severity="critical", dedup_minutes=60,
+                    severity="critical", dedup_minutes=1440,
                 )
                 continue
             self.db.execute(
@@ -531,7 +601,8 @@ class Remediator:
             )
             log.warning("reverted action %s on %s: %s", act["action"], act["target"], detail)
             self.notifier.raw(f"Reverted: {act['label']}", detail,
-                              priority=3, tags=["rewind"])
+                              priority=2, tags=["rewind"], channel=DIGEST,
+                              incident_id=act.get("incident_id"))
 
     async def maintain_failover(self) -> None:
         """While DNS failover is active, keep LAN DNS on the best healthy
@@ -561,7 +632,7 @@ class Remediator:
             log.warning("DNS failover re-pointed %s -> %s", previous, best)
             self.notifier.raw(
                 f"DNS failover re-pointed: {previous} → {best}", detail,
-                priority=4, tags=["arrows_counterclockwise"],
+                priority=2, tags=["arrows_counterclockwise"], channel=DIGEST,
             )
         self.db.kv_set_json("unifi.dns_failover_active", state)
 

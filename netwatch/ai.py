@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 from .config import Config
 from .db import Database
+from .policy import DIGEST, Policy
 
 log = logging.getLogger("netwatch.ai")
 
@@ -139,9 +140,19 @@ class Analyst:
         day_key = f"ai_count:{datetime.now(tz=timezone.utc).strftime('%Y-%m-%d')}"
         self.db.kv_set(day_key, str(int(self.db.kv_get(day_key) or 0) + 1))
         log.info("analysis stored for incident %s (%s)", incident_id, trigger)
-        self.notifier.raw(
-            f"Analysis: {inc['title']}", text, priority=3, tags=["brain"],
-        )
+        # The analysis lives on the incident (dashboard). It is only pushed
+        # when asked for (AI_NOTIFY), and never for a muted/acknowledged one.
+        if self.cfg.ai.notify:
+            self.notifier.raw(
+                f"Analysis: {inc['title']}", text, priority=2, tags=["brain"],
+                channel=Policy(self.db, self.cfg).incident_channel(inc, now),
+                incident_id=incident_id,
+            )
+        else:
+            self.notifier.raw(
+                f"Analysis ready: {inc['title']}", "See the incident on the dashboard.",
+                priority=1, tags=["brain"], channel=DIGEST, incident_id=incident_id,
+            )
         return text
 
     def _budget_ok(self, incident_id: int, now: float) -> bool:

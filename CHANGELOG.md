@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.4.0 — 2026-12-15
+
+Usefulness overhaul: a push now means "you need to do something". Everything
+else goes to the dashboard and a daily digest, and every alert can be
+dismissed.
+
+### Fixed — alerts that repeated forever
+- **Deny now sticks.** A denied fix was forgotten, so the next poll (~30 s
+  later) re-sent the whole alert with fresh buttons. Each fix is now offered
+  once per incident: denied, expired and failed all settle it.
+- **Ignored approvals are not re-requested** (was: every 60 min, forever).
+- **No approval request straight after an auto-fix.** The automatic restart
+  was followed on the same poll by a request to approve the same restart.
+- **Failed fixes are not retried blindly**, and a repeat failure or repeat
+  "didn't help" of the same fix goes to the digest instead of alerting again.
+- **"Still open" reminders decay** — one after `remind_hours`, one a day
+  later, then the digest — and stop when acknowledged (was: every 6 h, forever).
+- **Predictions have hysteresis**: two consecutive runs to open, three to
+  clear, and a 72 h re-alert cooldown (was: open/resolve on alternate hours
+  when a trend hovered at its threshold).
+- **Unstable checks roll up**: the third incident for a check within 24 h
+  sends one "is unstable" heads-up; further brief drops go to the digest,
+  and it still alerts if it stays down longer than 15 min. Flapping checks
+  follow the same rule instead of staying silent however long they are down.
+- **TrueNAS alerts are no longer announced twice** (per-alert push + the
+  alerts incident). "Revert FAILED" repeats daily, not hourly.
+
+### Added — dismissal
+- **Got it / Snooze 8h / Mute 7d buttons on every alert**, and on the
+  dashboard: acknowledge, snooze 1/8/24 h, per-check mute or digest-only
+  routing (key, namespace or glob; timed or permanent), and **maintenance
+  mode**. Mute is silent *and hands-off* (no automatic fixes); anything
+  still broken when a mute or maintenance window ends is announced then.
+- Dashboard **Mutes & routing** and **Notification log** panels — the log
+  shows everything pushed or kept quiet.
+
+### Changed — fewer, quieter messages
+- **Self-healing is one message.** A warning with an automatic fix is held
+  while the fix runs: success is a single silent "Self-healed" note; failure
+  is a single alert that says so. "Fix applied" is no longer pushed unless
+  you approved the fix yourself.
+- **Warnings are silent** (ntfy priority 2, was 4); criticals stay at 5.
+  `NTFY_PRIORITY_WARN` / `NTFY_PRIORITY_CRITICAL` to tune.
+- **Daily digest** (`NTFY_DIGEST_HOUR`, default 08:00, `-1` off): what
+  self-healed, what dropped briefly, what is still open or muted, pending
+  updates. Nothing to report = no digest.
+- AI analyses attach to the incident instead of being pushed
+  (`AI_NOTIFY=true` restores the push). "Watchdog online" is pushed only
+  after an install or upgrade. "Stabilized", "Reverted", "DNS failover
+  re-pointed" and informational events go to the digest.
+
+### Upgrade notes
+- Database migrates in place (new incident columns, `rules` and
+  `notify_log` tables).
+- The first start after upgrading sends a digest if anything is open.
+
 ## v0.3.0 — 2026-06-11
 
 Reliability and remediation depth, all validated against the live homelab.

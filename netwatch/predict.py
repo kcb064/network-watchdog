@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 
 from .models import FAIL, CheckResult
+from .policy import DIGEST, MUTE, PUSH, quieter, streak_step
 
 log = logging.getLogger("netwatch.predict")
 
@@ -91,32 +92,81 @@ def latency_anomaly(baseline: list[float], recent: list[float],
 # -- prediction incident management ------------------------------------------------
 
 def _manage(engine, key: str, active: bool, title: str, detail: str,
-            metric_value: float | None = None) -> None:
-    """Open/refresh/close a prediction incident; re-notify only if it worsens 25%."""
+            metric_value: float | None = None, announce: bool = True):
+    """Open/refresh/close a prediction incident, with hysteresis.
+
+    A trend hovering at its threshold used to open and resolve on alternate
+    hourly runs. Now it must hold for `open_runs` consecutive runs to open and
+    be gone for `close_runs` to close; one that clears and comes back within
+    `realert_hours` is recorded for the digest instead of pushed again. After
+    opening, it re-notifies only if it worsens by 25%.
+
+    Returns (incident, channel) when it just opened, else None. With
+    announce=False the caller sends the open notification itself.
+    """
     db = engine.db
+    cfg = engine.cfg.predictions
+    now = time.time()
     inc = db.query_one(
         "SELECT * FROM incidents WHERE key=? AND closed IS NULL", (key,)
     )
+    streak_key = f"predict_streak:{key}"
+    prev = int(db.kv_get(streak_key) or 0)
+    streak = streak_step(prev, active)
+    if inc is None and not active:
+        if prev != 0:
+            db.kv_set(streak_key, "0")
+        return None
+    db.kv_set(streak_key, str(streak))
     sig_key = f"predict_sig:{key}"
-    if active and inc is None:
-        inc_id = engine.open_incident(key, "prediction", "warn", title, detail, notify=True)
+
+    if inc is None:
+        if streak < cfg.open_runs:
+            return None
+        last = db.query_one(
+            "SELECT MAX(closed) AS closed FROM incidents WHERE key=? AND closed IS NOT NULL",
+            (key,),
+        )
+        channel = engine.policy.route(key, now)
+        if last and last["closed"] and now - last["closed"] < cfg.realert_hours * 3600:
+            channel = quieter(channel, DIGEST)  # same trend again: not news
+        inc_id = engine.open_incident(key, "prediction", "warn", title, detail)
         inc = db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,))
-        engine.notifier.incident_opened(inc)
         if metric_value is not None:
             db.kv_set(sig_key, str(metric_value))
-    elif active and inc is not None:
+        if announce:
+            engine.notifier.incident_opened(inc, channel=channel)
+            if channel == PUSH:
+                engine.mark_notified(inc_id, now)
+        return inc, channel
+
+    if active:
         db.execute("UPDATE incidents SET detail=?, title=? WHERE id=?",
                    (detail, title, inc["id"]))
-        last = db.kv_get(sig_key)
-        if metric_value is not None and last is not None and metric_value < float(last) * 0.75:
-            engine.notifier.raw(f"Worsening: {title}", detail, priority=4,
-                                tags=["crystal_ball"])
+        last_sig = db.kv_get(sig_key)
+        if (metric_value is not None and last_sig is not None
+                and metric_value < float(last_sig) * 0.75):
             db.kv_set(sig_key, str(metric_value))
-            db.execute("UPDATE incidents SET last_notified=? WHERE id=?",
-                       (time.time(), inc["id"]))
-    elif not active and inc is not None:
-        engine.close_incident(inc["id"])
-        engine.notifier.incident_closed(inc, annotation=" — trend back to normal")
+            if inc["last_notified"] > 0:
+                channel = engine.policy.incident_channel(inc, now)
+                engine.notifier.raw(
+                    f"Worsening: {title}", detail,
+                    priority=max(3, engine.notifier.prio("warn")),
+                    tags=["crystal_ball"], channel=channel, incident_id=inc["id"],
+                )
+                if channel == PUSH:
+                    engine.mark_notified(inc["id"], now)
+        return None
+
+    if streak <= -cfg.close_runs:
+        closed = engine.close_incident(inc["id"])
+        db.kv_set(streak_key, "0")
+        if closed and inc["last_notified"] > 0:
+            engine.notifier.incident_closed(
+                closed, annotation=" — trend back to normal",
+                channel=engine.policy.route(key, now), low=True,
+            )
+    return None
 
 
 def _series_by_label(db, metric: str, since: float, label: str) -> dict[str, list]:
@@ -166,29 +216,49 @@ def _disk_fill(engine, now: float, cfg) -> None:
                 f"Pool {pool} fill trend", detail, metric_value=eta)
 
 
-async def _offer_leak_restart(engine, name: str, key: str) -> None:
-    """One restart offer per leak incident, via the normal approval flow."""
-    inc = engine.db.query_one(
-        "SELECT * FROM incidents WHERE key=? AND closed IS NULL", (key,)
-    )
-    if not inc:
-        return
-    if engine.db.query_one(
+async def _offer_leak_restart(engine, name: str, key: str, opened=None) -> None:
+    """One restart offer per leak incident, via the normal approval flow.
+
+    `opened` is _manage()'s (incident, channel) when the incident opened on
+    this run: its announcement and the restart offer then go out as ONE
+    message instead of two."""
+    now = time.time()
+    inc, channel = opened if opened else (None, PUSH)
+    if inc is None:
+        inc = engine.db.query_one(
+            "SELECT * FROM incidents WHERE key=? AND closed IS NULL", (key,)
+        )
+        if not inc:
+            return
+        channel = engine.policy.incident_channel(inc, now)
+    plan = None
+    already = engine.db.query_one(
         "SELECT id FROM actions WHERE incident_id=?", (inc["id"],)
-    ):
-        return  # already offered (or acted) for this leak
-    check = CheckResult(
-        key, FAIL, inc["detail"], severity="warn",
-        meta={"name": f"Container {name}",
-              "remediation": {"kind": "memleak_restart", "name": name}},
     )
-    plan = await engine.remediator.consider(inc, check)
+    if not already and channel != MUTE:
+        check = CheckResult(
+            key, FAIL, inc["detail"], severity="warn",
+            meta={"name": f"Container {name}",
+                  "remediation": {"kind": "memleak_restart", "name": name}},
+        )
+        # An approval nobody will see (digest-routed) is not worth creating.
+        plan = await engine.remediator.consider(inc, check, auto_only=channel != PUSH)
     if plan and plan[0] == "auto":  # only via explicit user override
+        if opened:
+            engine.notifier.incident_opened(
+                inc, fix_note=f"Auto-fix: {plan[1]['label']}", channel=channel)
         await engine.remediator.execute(plan[1])
     elif plan and plan[0] == "approve":
-        engine.notifier.incident_opened(inc, approval=plan[1])
-        engine.db.execute("UPDATE incidents SET last_notified=? WHERE id=?",
-                          (time.time(), inc["id"]))
+        if opened:
+            engine.notifier.incident_opened(inc, approval=plan[1], channel=channel)
+        else:
+            engine.notifier.fix_offer(inc, plan[1], channel=channel)
+    elif opened:
+        engine.notifier.incident_opened(inc, channel=channel)
+    else:
+        return
+    if channel == PUSH:
+        engine.mark_notified(inc["id"], now)
 
 
 async def _memory_leaks(engine, now: float, cfg) -> None:
@@ -222,10 +292,18 @@ async def _memory_leaks(engine, now: float, cfg) -> None:
             f"now {current / 1024 / 1024:.0f} MB). At this rate host RAM is exhausted in "
             f"~{eta_days:.1f} days. Likely a memory leak — a restart will reclaim it."
         )
-        _manage(engine, f"predict.memleak.{name}", active,
-                f"Possible memory leak: {name}", detail, metric_value=eta_days)
+        opened = _manage(engine, f"predict.memleak.{name}", active,
+                         f"Possible memory leak: {name}", detail,
+                         metric_value=eta_days, announce=False)
         if active:
-            await _offer_leak_restart(engine, name, f"predict.memleak.{name}")
+            await _offer_leak_restart(engine, name, f"predict.memleak.{name}", opened)
+
+    # A container that was removed leaves no samples to clear its prediction.
+    for inc in db.query(
+        "SELECT key FROM incidents WHERE closed IS NULL AND key LIKE 'predict.memleak.%'"
+    ):
+        if inc["key"][len("predict.memleak."):] not in series:
+            _manage(engine, inc["key"], False, "", "")
 
 
 def _wan_latency(engine, now: float, cfg) -> None:

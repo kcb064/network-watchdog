@@ -113,3 +113,31 @@ footer { text-align: center; padding: 1rem; }
   cursor: pointer; font-size: .8rem; padding: .05rem .35rem; vertical-align: middle;
 }
 .ai-btn:hover { border-color: var(--accent); }
+
+/* dismissal controls */
+select.mini, button.plain, .rule-form input, .rule-form select {
+  background: var(--card2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; font-size: .78rem; padding: .18rem .4rem; font-family: inherit;
+}
+select.mini, button.plain { cursor: pointer; }
+select.mini:hover, button.plain:hover { border-color: var(--accent); }
+.check select.mini { margin-left: auto; flex: none; padding: 0 .15rem; max-width: 2.6rem; }
+.badge {
+  display: inline-block; border: 1px solid var(--border); border-radius: 99px;
+  padding: 0 .45rem; font-size: .72rem; color: var(--muted); white-space: nowrap;
+}
+.badge.quiet { color: var(--accent); border-color: var(--accent); }
+.inc-actions { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; margin-top: .35rem; }
+#maint {
+  background: #1d2a3b; border: 1px solid var(--accent); color: var(--text);
+  padding: .6rem .9rem; border-radius: 10px; margin-bottom: 1rem; font-size: .88rem;
+  display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+}
+#maint.hidden { display: none; }
+.rule-form { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }
+.rule-form input { flex: 1 1 320px; padding: .35rem .5rem; }
+.rule-form select, .rule-form button { padding: .35rem .5rem; }
+.log-head { display: flex; justify-content: space-between; align-items: center;
+  gap: 1rem; margin-bottom: .4rem; }
+td.msg-cell { color: var(--muted); overflow-wrap: anywhere; }
+#notify-log td:nth-child(1), #notify-log td:nth-child(2) { white-space: nowrap; }

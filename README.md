@@ -19,12 +19,14 @@ monitored over the APIs you already have.
 |---|---|
 | Detect outages | Polls every service (default 30 s) with hysteresis: 3 consecutive failures open an incident, 2 successes close it — no alerts from a single dropped packet |
 | Root-cause grouping | If the WAN is down, DNS/HTTP failures are attributed to it instead of spamming you with 5 alerts |
-| Flap suppression | A service bouncing up/down gets one "flapping" alert, then up/down alerts are muted until it stabilizes — automatic fixes keep running and are always announced |
+| Quiet by design | A push means "you need to do something". Self-healed problems arrive as one silent note, warnings are silent, and everything else waits for the **daily digest** — see [Staying quiet](#staying-quiet) |
+| Dismiss from the alert | Every alert carries **Got it / Snooze 8h / Mute 7d** buttons; the dashboard adds per-check mutes, digest-only routing and a maintenance mode |
+| Unstable checks | Something that keeps bouncing gets one "is unstable" heads-up a day; its brief drops go to the digest, and it still alerts if it stays down 15+ min — automatic fixes keep running |
 | Predict disk full | Linear trend on pool usage → "Pool tank full in ~12 days" before it happens |
 | Predict memory leaks | Containers with steadily climbing RAM are flagged with their exhaustion ETA |
 | Predict ISP degradation | Recent ping latency vs. 7-day baseline (z-score) |
-| Auto-fix (tiered) | Crashed/unhealthy containers restarted automatically; risky fixes (reboot an AP, restart HA) send an **Approve/Deny button in the ntfy notification** |
-| Verify fixes | If a fix doesn't resolve the incident within 10 min, you're told it didn't work |
+| Auto-fix (tiered) | Crashed/unhealthy containers restarted automatically; risky fixes (reboot an AP, restart HA) send an **Approve/Deny button in the ntfy notification** — asked once per incident, never re-asked |
+| Verify fixes | If a fix doesn't resolve the incident within 10 min, you're told it didn't work — once |
 | Audit log | Every action — auto or approved — is recorded and shown on the dashboard |
 | Survive outages | Notifications queue in SQLite and retry with backoff, so you still get the story after the WAN comes back |
 | Dead man's switch | Optional healthchecks.io heartbeat — the one failure (NAS death) it can't report itself |
@@ -153,9 +155,14 @@ REMEDIATION_OVERRIDES=unifi.restart_device=auto,unifi.poe_cycle=auto,wan.power_c
   can't be delivered mid-outage. They auto-retry with doubling backoff
   (30 min → 1 h → …), up to `max_auto_attempts` (default 3) per 6 h, and only
   then fall back to an approval request (queued, delivered when possible).
-- **Everything else** (e.g. container restarts) downgrades to an approval
-  after one auto attempt per 30 min — a fix that isn't sticking should get a
-  human look before it loops.
+- **Everything else** (e.g. container restarts) runs at most once per
+  incident. If it fails or doesn't help you get one alert saying so; if the
+  same thing breaks again within 30 min the next incident asks for approval
+  instead — a fix that isn't sticking should get a human look.
+
+**Each fix is offered once per incident.** Tapping Deny, or letting the
+approval expire, settles it: the watchdog will not ask again for that
+incident.
 
 - Switch to `approve_all` (everything asks) or `off` (suggest-only) globally,
   or override per action in `remediation.overrides`.
@@ -163,12 +170,56 @@ REMEDIATION_OVERRIDES=unifi.restart_device=auto,unifi.poe_cycle=auto,wan.power_c
 - Approval links are single-use tokens that expire after 60 min.
 - Every fix is verified: still broken 10 min later → escalation alert.
 
+## Staying quiet
+
+The watchdog sorts everything it could tell you into three channels:
+
+| Channel | What goes there |
+|---|---|
+| **Push, loud** (priority 5) | A critical incident opening, a critical fix that failed or didn't help |
+| **Push, normal** (priority 3) | A fix you approved finishing, DNS failover kicking in, an "is unstable" heads-up |
+| **Push, silent** (priority 2) | Warnings, "self-healed" notes, resolutions of things you acknowledged |
+| **Daily digest** (08:00) | Successful automatic fixes, brief drops of unstable checks, informational events, restarts, reverted mitigations, AI analyses |
+
+One incident is one conversation, not six messages:
+
+- A **warning with an automatic fix** is held while the fix runs. It worked →
+  a single silent *"Self-healed: Container plex"*. It failed or didn't help →
+  a single alert that says so.
+- A **critical** incident alerts immediately, then tells you when it resolves.
+  "Still open" reminders decay — one after 6 h, one a day later, then the
+  digest lists it — and stop the moment you acknowledge.
+- **Predictions** need to hold for two consecutive hourly runs to open and be
+  gone for three to clear; one that clears and returns within 72 h goes to
+  the digest instead of alerting again.
+
+Dismissing, from the notification or the dashboard:
+
+| Control | Effect |
+|---|---|
+| **Got it** (acknowledge) | No reminders or follow-ups for this incident; a silent note when it resolves |
+| **Snooze** 1 / 8 / 24 h | Quiet until then; one nudge if it is still broken |
+| **Mute check** | Silent *and hands-off* — no alerts, no automatic fixes — for 1 h / 24 h / 7 d / until removed. Still broken when the mute lifts → announced then |
+| **Digest only** | Never pushes, listed in the digest, automatic fixes still run |
+| **Maintenance mode** | Everything muted for 1–8 h while you work on the lab |
+
+Rules accept a check key (`docker.container.plex`), a namespace
+(`docker` covers every container) or a glob (`unifi.device.*`), and are
+managed under **Mutes & routing** on the dashboard. The **Notification log**
+there shows everything that was pushed or kept quiet, and why your phone
+stayed silent.
+
+Tuning (all optional): `NTFY_DIGEST_HOUR` (default `8`, `-1` = off),
+`NTFY_PRIORITY_CRITICAL` (default `5`), `NTFY_PRIORITY_WARN` (default `2`),
+`REMIND_HOURS` (default `6`, `0` = never).
+
 ## AI incident analysis (optional)
 
 Set `ANTHROPIC_API_KEY` (from [console.anthropic.com](https://console.anthropic.com))
 and every critical incident, failed fix, and fix-that-didn't-help gets a short
-Claude-written diagnosis — probable cause, evidence, next steps — pushed via
-ntfy and shown under the incident on the dashboard. The analyst sees what an
+Claude-written diagnosis — probable cause, evidence, next steps — shown under
+the incident on the dashboard (set `AI_NOTIFY=true` to also have it pushed
+via ntfy). The analyst sees what an
 SRE would: current check states, remediation history, metric summaries, and
 the failing container's logs (or HA's error log).
 
@@ -212,7 +263,7 @@ it every minute, and healthchecks.io alerts you when the pings stop.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest tests        # pure-logic core (90+ tests)
+.venv/bin/python -m pytest tests        # logic + end-to-end alert flows (150+ tests)
 .venv/bin/python -m netwatch --config config.example.yaml --data data
 ```
 
@@ -224,11 +275,13 @@ Architecture:
 ```
 netwatch/
   engine.py       state machine (hysteresis, flap, escalation) + scheduling
+  policy.py       who gets told what: mutes, digest routing, maintenance, ack/snooze
+  digest.py       daily digest text
   collectors/     wan, docker_, adguard, homeassistant, unifi, truenas
   predict.py      disk-fill ETA, memory-leak ETA, latency anomaly (pure math)
   remediate.py    action registry, tier policy, approval tokens, audit
   notify.py       ntfy JSON publish + persistent retry queue
-  web.py          FastAPI dashboard + JSON API + approval endpoints
+  web.py          FastAPI dashboard + JSON API + approval/dismissal endpoints
   db.py           SQLite (WAL): samples, check_states, incidents, actions, queue
 ```
 
@@ -236,7 +289,6 @@ netwatch/
 
 - Generic ping/TCP/HTTP checks for arbitrary LAN devices
 - TLS certificate expiry countdowns
-- Daily/weekly digest notification
 - AI-proposed remediations from the action registry, gated by the existing
   approval flow (Phase 2 of the analyst)
 - Smart-plug executors with direct local HTTP (Shelly/Tasmota) so power-cycle

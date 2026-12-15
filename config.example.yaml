@@ -28,10 +28,18 @@ poll:
 state:
   open_after: 3        # consecutive bad polls before an incident opens (~90 s)
   close_after: 2       # consecutive good polls before it closes
-  flap_threshold: 6    # state changes within the window => "flapping", alerts muted
+  flap_threshold: 6    # state changes within the window => "flapping"
   flap_window_minutes: 60
   flap_calm_minutes: 30
-  remind_hours: 6      # re-notify still-open critical incidents (0 = never)
+  # "Still open" reminders for critical incidents decay: one after this many
+  # hours, one a day later, then the daily digest lists it (0 = never).
+  remind_hours: 6
+  # A check that opens this many incidents within the window is "unstable":
+  # one heads-up, then its brief drops go to the digest. It still alerts if
+  # it stays down longer than quiet_hold_minutes.
+  recurrence_threshold: 3
+  recurrence_window_hours: 24
+  quiet_hold_minutes: 15
 
 ntfy:
   enabled: true
@@ -39,7 +47,10 @@ ntfy:
   topic: "${NTFY_TOPIC}"
   token: "${NTFY_TOKEN}"
   notify_recoveries: true
-  startup_message: true
+  startup_message: true            # pushed after an install/upgrade; restarts go to the digest
+  priority_critical: 5             # ntfy priority 1 (min) .. 5 (urgent)
+  priority_warn: 2                 # warnings arrive silently
+  digest_hour: 8                   # local hour of the daily digest; -1 = off
 
 # ---------------------------------------------------------------------------
 # Monitored services — flip enabled: true and fill in URLs (prefer IPs over
@@ -150,6 +161,9 @@ predictions:
   disk_warn_days: 14          # "pool full in N days" warning horizon
   mem_leak_window_hours: 24
   latency_z_threshold: 3.0
+  open_runs: 2                # consecutive hourly runs before a prediction opens
+  close_runs: 3               # consecutive clear runs before it closes
+  realert_hours: 72           # same prediction again within this: digest, not a push
 
 # AI incident analysis (off unless an Anthropic API key is provided).
 ai:

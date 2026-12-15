@@ -12,8 +12,17 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
 
 from . import __version__
+from .policy import DIGEST, MUTE, route_for
+
+
+class RuleIn(BaseModel):
+    pattern: str
+    mode: str = MUTE          # mute | digest
+    hours: float | None = None  # None / 0 = until removed
+    note: str = ""
 
 GROUPS = [
     ("wan", "Internet"),
@@ -73,6 +82,8 @@ def create_app(engine) -> FastAPI:
         db = engine.db
         now = time.time()
         states = db.query("SELECT * FROM check_states ORDER BY key")
+        rules = engine.policy.rules(now)
+        maintenance = engine.policy.maintenance_until(now)
         rank = {"fail": 2, "warn": 1, "ok": 0}
         groups = []
         for gid, label in GROUPS:
@@ -82,6 +93,7 @@ def create_app(engine) -> FastAPI:
                 continue
             for c in checks:
                 c["meta"] = json.loads(c.get("meta") or "{}")
+                c["route"] = MUTE if maintenance else route_for(c["key"], rules, now)
                 c.pop("transitions", None)
             worst = max((rank.get(c["status"], 0) for c in checks), default=0)
             groups.append({
@@ -105,6 +117,16 @@ def create_app(engine) -> FastAPI:
             "FROM actions ORDER BY created DESC LIMIT 30"
         )
         queue = db.query_one("SELECT COUNT(*) AS n FROM notify_queue")
+        for inc in open_inc:
+            inc["route"] = MUTE if maintenance else route_for(inc["key"], rules, now)
+        notify_log = db.query(
+            "SELECT id, ts, channel, title, message, priority FROM notify_log "
+            "ORDER BY ts DESC LIMIT 40"
+        )
+        pushed_24h = db.query_one(
+            "SELECT COUNT(*) AS n FROM notify_log WHERE channel='push' AND ts>?",
+            (now - 86400,),
+        )
 
         metric_latest = {}
         for name in [
@@ -131,7 +153,12 @@ def create_app(engine) -> FastAPI:
             "app": {
                 "version": __version__, "now": now, "started": engine.started,
                 "ntfy": engine.notifier.enabled, "notify_queue": queue["n"] if queue else 0,
+                "maintenance_until": maintenance,
+                "digest_hour": engine.cfg.ntfy.digest_hour,
+                "pushed_24h": pushed_24h["n"] if pushed_24h else 0,
             },
+            "rules": rules,
+            "notify_log": notify_log,
             "groups": groups,
             "incidents": {"open": open_inc, "recent": recent},
             "approvals": approvals,
@@ -176,6 +203,79 @@ def create_app(engine) -> FastAPI:
                 status_code=502,
             )
         return {"ok": True, "analysis": text}
+
+    # -- dismissal controls ---------------------------------------------------
+    # Token-authorized like approvals, so the buttons inside an ntfy
+    # notification work from a phone; the dashboard reads tokens from the
+    # (authenticated) overview.
+
+    def _incident_for(incident_id: int, token: str) -> dict:
+        inc = engine.db.query_one("SELECT * FROM incidents WHERE id=?", (incident_id,))
+        if not inc or not secrets.compare_digest(inc.get("token") or "", token):
+            raise HTTPException(status_code=403, detail="invalid token")
+        return inc
+
+    @app.post("/api/incidents/{incident_id}/ack")
+    def ack_incident(incident_id: int, token: str = Query(...)):
+        inc = _incident_for(incident_id, token)
+        if inc["closed"]:
+            return {"ok": True, "message": "already resolved"}
+        engine.policy.ack(incident_id)
+        return {"ok": True, "message": "acknowledged — quiet until it resolves"}
+
+    @app.post("/api/incidents/{incident_id}/unack")
+    def unack_incident(incident_id: int, token: str = Query(...)):
+        _incident_for(incident_id, token)
+        engine.policy.unack(incident_id)
+        return {"ok": True, "message": "alerts for this incident are back on"}
+
+    @app.post("/api/incidents/{incident_id}/snooze")
+    def snooze_incident(incident_id: int, token: str = Query(...),
+                        hours: float = Query(8, gt=0, le=168)):
+        inc = _incident_for(incident_id, token)
+        if inc["closed"]:
+            return {"ok": True, "message": "already resolved"}
+        until = engine.policy.snooze(incident_id, hours)
+        return {"ok": True, "message": f"snoozed for {hours:g} h", "until": until}
+
+    @app.post("/api/incidents/{incident_id}/mute")
+    def mute_incident(incident_id: int, token: str = Query(...),
+                      hours: float = Query(168, ge=0, le=8760),
+                      mode: str = Query(MUTE)):
+        """Mute (or digest-route) the CHECK behind this incident — covers
+        future incidents too. hours=0 means until removed."""
+        inc = _incident_for(incident_id, token)
+        if mode not in (MUTE, DIGEST):
+            raise HTTPException(status_code=400, detail="mode must be mute or digest")
+        rule = engine.policy.add_rule(inc["key"], mode, hours or None, note=inc["title"])
+        return {"ok": True, "message": f"{inc['key']}: {mode}", "rule": rule}
+
+    @app.post("/api/rules", dependencies=[Depends(auth)])
+    def add_rule(body: RuleIn):
+        try:
+            rule = engine.policy.add_rule(body.pattern, body.mode, body.hours, body.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "rule": rule}
+
+    @app.delete("/api/rules/{rule_id}", dependencies=[Depends(auth)])
+    def remove_rule(rule_id: int):
+        return {"ok": engine.policy.remove_rule(rule_id)}
+
+    @app.post("/api/maintenance", dependencies=[Depends(auth)])
+    def start_maintenance(hours: float = Query(2, gt=0, le=72)):
+        until = engine.policy.set_maintenance(hours)
+        return {"ok": True, "until": until}
+
+    @app.delete("/api/maintenance", dependencies=[Depends(auth)])
+    def end_maintenance():
+        engine.policy.clear_maintenance()
+        return {"ok": True}
+
+    @app.post("/api/digest", dependencies=[Depends(auth)])
+    def send_digest_now():
+        title, message = engine.send_digest(force=True)
+        return {"ok": True, "title": title, "message": message}
 
     @app.post("/api/actions/{action_id}/approve")
     async def approve(action_id: int, token: str = Query(...)):

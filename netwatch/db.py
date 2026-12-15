@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import threading
 import time
@@ -42,8 +43,13 @@ CREATE TABLE IF NOT EXISTS incidents (
     opened REAL NOT NULL,
     closed REAL,
     root_cause TEXT,
-    last_notified REAL NOT NULL DEFAULT 0,
-    analysis TEXT
+    last_notified REAL NOT NULL DEFAULT 0,  -- 0 = the user was never told
+    analysis TEXT,
+    token TEXT,                 -- authorizes ack/snooze/mute buttons
+    acked REAL,                 -- acknowledged: quiet until it closes
+    snoozed_until REAL,         -- quiet until this time
+    hold_until REAL,            -- open alert deferred until this time
+    remind_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_open ON incidents (closed, opened);
 
@@ -74,6 +80,28 @@ CREATE TABLE IF NOT EXISTS notify_queue (
     next_attempt REAL NOT NULL DEFAULT 0
 );
 
+-- Per-check routing: mute = silent and hands-off, digest = no push.
+CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT NOT NULL,      -- check key, key prefix, or fnmatch glob
+    mode TEXT NOT NULL,         -- mute | digest
+    until REAL,                 -- NULL = until removed
+    created REAL NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+-- Everything the watchdog said (push) or deliberately kept quiet (digest).
+CREATE TABLE IF NOT EXISTS notify_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    channel TEXT NOT NULL,      -- push | digest
+    title TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 3,
+    incident_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_notify_log_ts ON notify_log (ts);
+
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -96,11 +124,24 @@ class Database:
             for ddl in (
                 "ALTER TABLE actions ADD COLUMN reverted REAL",
                 "ALTER TABLE incidents ADD COLUMN analysis TEXT",
+                "ALTER TABLE incidents ADD COLUMN token TEXT",
+                "ALTER TABLE incidents ADD COLUMN acked REAL",
+                "ALTER TABLE incidents ADD COLUMN snoozed_until REAL",
+                "ALTER TABLE incidents ADD COLUMN hold_until REAL",
+                "ALTER TABLE incidents ADD COLUMN remind_count INTEGER NOT NULL DEFAULT 0",
             ):
                 try:
                     self._conn.execute(ddl)
                 except sqlite3.OperationalError:
                     pass
+            # Incidents opened before tokens existed still need working buttons.
+            for row in self._conn.execute(
+                "SELECT id FROM incidents WHERE token IS NULL"
+            ).fetchall():
+                self._conn.execute(
+                    "UPDATE incidents SET token=? WHERE id=?",
+                    (secrets.token_urlsafe(18), row["id"]),
+                )
             self._conn.commit()
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
@@ -155,6 +196,8 @@ class Database:
         self.execute(
             "DELETE FROM actions WHERE created < ? AND status != 'pending'", (cutoff,)
         )
+        self.execute("DELETE FROM notify_log WHERE ts < ?", (cutoff,))
+        self.execute("DELETE FROM rules WHERE until IS NOT NULL AND until < ?", (cutoff,))
         with self._lock:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 

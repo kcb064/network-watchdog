@@ -281,17 +281,22 @@ class TruenasCollector(Collector):
                 meta={"name": "TrueNAS alerts"},
             ))
 
-        # Push each *new* non-INFO alert individually (SMART failures, scrub
-        # errors, etc.), deduped by alert uuid.
+        # The truenas.alerts incident announces the alerts present when it
+        # opens. Only an alert that arrives *later*, while that incident is
+        # already open, gets its own push — otherwise every alert was told
+        # twice (once here, once by the incident).
+        incident_open = bool(self.db.query_one(
+            "SELECT id FROM incidents WHERE key='truenas.alerts' AND closed IS NULL"
+        ))
         seen: list[str] = self.db.kv_get_json("truenas.seen_alerts", [])
         new_seen = []
         for a in alerts:
             uid = a.get("uuid") or a.get("id") or ""
             level = (a.get("level") or "INFO").upper()
             new_seen.append(uid)
-            if uid and uid not in seen and level != "INFO":
+            if uid and uid not in seen and level != "INFO" and incident_open:
                 out.events.append(Event(
-                    f"truenas.alert.{uid}", f"TrueNAS alert ({level})",
+                    f"truenas.alerts.new.{uid}", f"TrueNAS alert ({level})",
                     (a.get("formatted") or a.get("klass") or "")[:500],
                     severity="critical" if level in ALERT_BAD else "warn",
                     dedup_minutes=7 * 24 * 60,
